@@ -2,6 +2,11 @@ module JSONLogic
   ITERABLE_KEY = "".freeze
 
   class Operation
+    # These operators consume a single array as a value. Other operators,
+    # including custom callbacks and missing, retain the legacy argument list.
+    ARRAY_VALUE_OPERATORS = %w[+ ! !! and or if ?: merge].freeze
+    FLOAT_PREFIX = /\A[\t-\r\p{Zs}\u2028\u2029\uFEFF]*([+-]?(?:Infinity|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?))/
+
     LAMBDAS = {
       'var' => ->(v, d) do
         if !(d.is_a?(Hash) || d.is_a?(Array))
@@ -96,13 +101,17 @@ module JSONLogic
       '<='    => ->(v, d) { v.map(&:to_f).each_cons(2).all? { |i, j| i <= j } },
       'max'   => ->(v, d) { v.map(&:to_f).max },
       'min'   => ->(v, d) { v.map(&:to_f).min },
-      '+'     => ->(v, d) { v.map(&:to_f).reduce(:+) },
+      '+'     => ->(v, d) do
+        v.reduce(0.0) do |sum, value|
+          sum + (value.is_a?(Array) ? array_addend(value) : value.to_f)
+        end
+      end,
       '-'     => ->(v, d) { v.map!(&:to_f); v.size == 1 ? -v.first : v.reduce(:-) },
       '*'     => ->(v, d) { v.map(&:to_f).reduce(:*) },
       '/'     => ->(v, d) { v.map(&:to_f).reduce(:/) },
       '%'     => ->(v, d) { v.map(&:to_i).reduce(:%) },
       '^'     => ->(v, d) { v.map(&:to_f).reduce(:**) },
-      'merge' => ->(v, d) { v.flatten },
+      'merge' => ->(v, d) { v.flatten(1) },
       'in'    => ->(v, d)  do
         result = interpolated_block(v[1], d)&.include? v[0]
         result.nil? ? false : result
@@ -128,12 +137,38 @@ module JSONLogic
         values.map { |val| JSONLogic.apply(val, data) }
       end
 
-      interpolated.flatten!(1) if interpolated.size == 1           # [['A']] => ['A']
+      if interpolated.size == 1 && interpolated.first.is_a?(Array) &&
+          !ARRAY_VALUE_OPERATORS.include?(operator.to_s)
+        interpolated.flatten!(1)
+      end
 
       return LAMBDAS[operator.to_s].call(interpolated, data) if is_standard?(operator)
       return CUSTOM_LAMBDAS[operator.to_s].call(interpolated, data) if is_custom?(operator)
       raise ArgumentError, "Unknown operator #{operator}"
     end
+
+    # JS parses the numeric prefix of a comma-joined array. Only the first
+    # field can contribute, even when the array contains nested arrays.
+    def self.array_addend(value)
+      value = value.first
+      if value.is_a?(Array)
+        seen = {}.compare_by_identity
+        while value.is_a?(Array)
+          return Float::NAN if seen.key?(value)
+          seen[value] = true
+          value = value.first
+        end
+      end
+      return value.to_f if value.is_a?(Numeric)
+      return Float::NAN unless value.is_a?(String)
+
+      token = value[FLOAT_PREFIX, 1]
+      return Float::NAN unless token
+      return token.start_with?('-') ? -Float::INFINITY : Float::INFINITY if token.end_with?('Infinity')
+
+      token.sub(/\.(?=[eE])/, '.0').to_f
+    end
+    private_class_method :array_addend
 
     def self.is_standard?(operator)
       LAMBDAS.key?(operator.to_s)
